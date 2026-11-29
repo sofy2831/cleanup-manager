@@ -269,7 +269,7 @@
 
   <script type="module">
     import { db } from "./firebase-init.js";
-    import { doc, getDoc, setDoc, updateDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
+    import { doc, getDoc, writeBatch, runTransaction, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
 
     const alertBox = document.getElementById("alertBox");
     const subLine = document.getElementById("subLine");
@@ -675,7 +675,7 @@
       }
     }
 
-    async function upsertMissionQueue(type, missionData){
+    function upsertMissionQueue(batch, type, missionData){
       const queueId = buildQueueId(prestationId, type);
       const presta = tokenDoc?.presta || {};
       const missionDetail = guessMissionDetail(type);
@@ -714,7 +714,7 @@
         updatedAt: serverTimestamp()
       };
 
-      await setDoc(doc(db, "missionQueue", queueId), payload, { merge:true });
+      batch.set(doc(db, "missionQueue", queueId), payload, { merge:true });
     }
 
     async function load(){
@@ -928,12 +928,10 @@
           };
 
           try{
-            await updateDoc(doc(db, "events", prestationId, "missions", type), payload);
-
-            const refreshedMission = await getDoc(doc(db, "events", prestationId, "missions", type));
-            const missionData = refreshedMission.exists() ? (refreshedMission.data() || {}) : d;
-
-            await upsertMissionQueue(type, missionData);
+            const batch = writeBatch(db);
+            batch.update(doc(db, "events", prestationId, "missions", type), payload);
+            upsertMissionQueue(batch, type, {...d, ...payload});
+            await batch.commit();
 
             showAlert(`✅ Mission "${type}" terminée (verrouillée).`, true);
             await load();
@@ -971,13 +969,20 @@
           return;
         }
 
-        await updateDoc(doc(db,"events",prestationId),{
-  status: "A_VALIDER",
-  opStatus: "A_VALIDER",
-  proofToken: token,
-  agentFinishedAt: serverTimestamp(),
-  updatedAt: serverTimestamp()
-});
+        await runTransaction(db, async tx => {
+          const ref = doc(db, "events", prestationId);
+          const snap = await tx.get(ref);
+          if(!snap.exists()) throw new Error("Prestation introuvable.");
+          const event = snap.data();
+          const current = String(event.opStatus || event.status || "").toUpperCase();
+          if(["REALISEE", "ANNULEE"].includes(current)) return;
+          // Un lien agent peut ne couvrir qu'une partie des missions : ne pas lire les missions hors token.
+          const own = await Promise.all(TYPES.map(t => tx.get(doc(db,"events",prestationId,"missions",t))));
+          const allOwnValidated = own.every(m => m.exists() && String(m.data().status || "").toUpperCase() === "VALIDEE");
+          const patch = {proofToken:token, agentFinishedAt:serverTimestamp(), updatedAt:serverTimestamp()};
+          if(!allOwnValidated){ patch.status = "A_VALIDER"; patch.opStatus = "A_VALIDER"; }
+          tx.update(ref, patch);
+        });
 
         const presta = tokenDoc?.presta || {};
         const url =
