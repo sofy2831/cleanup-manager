@@ -765,7 +765,7 @@
   import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-auth.js";
   import {
     collection, query, where, orderBy, limit, getDocs,
-    doc, deleteDoc, getDoc, updateDoc, addDoc, serverTimestamp
+    doc, deleteDoc, getDoc, updateDoc, addDoc, serverTimestamp, runTransaction
   } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
 
   const helloLine = document.getElementById("helloLine");
@@ -942,7 +942,9 @@
   }
 
   function expectedMissionTypesFromInterventions(eventDoc){
-    const interventions = normalizeInterventions(eventDoc);
+    const explicit = [...new Set((Array.isArray(eventDoc?.missionTypes) ? eventDoc.missionTypes : []).map(x => String(x).trim().toUpperCase()).filter(isBusinessMissionId))];
+    if(explicit.length) return explicit;
+    const interventions = Array.isArray(eventDoc?.interventions) ? eventDoc.interventions : normalizeInterventions(eventDoc);
     const out = new Set();
 
     for(const iv of interventions){
@@ -1679,40 +1681,6 @@
     }
   }
 
-  async function loadMissionsForEvent(eventId){
-    const out = [];
-    try{
-      const snap = await getDocs(collection(db, "events", eventId, "missions"));
-      snap.forEach(d=>{
-        out.push({
-          id: d.id,
-          ...(d.data() || {})
-        });
-      });
-    }catch(err){
-      console.warn("loadMissionsForEvent failed", eventId, err);
-    }
-    return out;
-  }
-
-  async function recalcEventStatus(eventId){
-    const eSnap = await getDoc(doc(db, "events", eventId));
-    if(!eSnap.exists()) throw new Error("Prestation introuvable.");
-
-    const eventDoc = { id: eSnap.id, ...(eSnap.data() || {}) };
-    const missions = await loadMissionsForEvent(eventId);
-
-    const nextStatus = synthesizeEventStatusFromExpectedMissions(eventDoc, missions);
-
-    await updateDoc(doc(db, "events", eventId), {
-      opStatus: nextStatus,
-      statusUpdatedAt: serverTimestamp(),
-      updatedAt: serverTimestamp()
-    });
-
-    return nextStatus;
-  }
-
   function computeTotalsFromLines(lines){
     let ht = 0;
     for(const l of (Array.isArray(lines) ? lines : [])){
@@ -1922,6 +1890,7 @@
     const obj = {
       id,
       opStatus: x.opStatus || x.status || "EN_COURS",
+      missionTypes: x.missionTypes || [],
 
       dateKey: x.dateKey || x.date || "",
       time: x.time || "",
@@ -1991,6 +1960,7 @@
       snap.forEach(d => docs.push({ id:d.id, ...(d.data() || {}) }));
     }catch(err){
       console.warn("missionQueue inaccessible", err);
+      showAlert("Impossible de charger les missions à valider : " + (err?.message || "erreur Firestore"));
       return;
     }
 
@@ -2034,34 +2004,37 @@
       if(progressEl) progressEl.style.display = "block";
       if(itemEl) itemEl.classList.add("validating");
 
-      const missionRef = doc(db, "events", row.eventId, "missions", row.missionId);
-
-      await updateDoc(missionRef, {
-        status: "VALIDEE",
-        validatedAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
+      await runTransaction(db, async tx => {
+        const eventRef = doc(db, "events", row.eventId);
+        const queueRef = doc(db, "missionQueue", row.queueId);
+        const eventSnap = await tx.get(eventRef);
+        const queueSnap = await tx.get(queueRef);
+        if(!eventSnap.exists() || !queueSnap.exists()) throw new Error("Prestation ou file introuvable.");
+        const event = eventSnap.data();
+        const queue = queueSnap.data();
+        if(event.conciergerieUid !== currentUser.uid || queue.conciergerieUid !== currentUser.uid || queue.eventId !== row.eventId || queue.missionId !== row.missionId) throw new Error("Mission incohérente.");
+        if(normalizeOpStatus(event.opStatus || event.status) === "ANNULEE") throw new Error("Prestation annulée.");
+        const expected = expectedMissionTypesFromInterventions(event);
+        if(!expected.includes(row.missionId)) throw new Error("Mission non attendue.");
+        const refs = expected.map(id => doc(db, "events", row.eventId, "missions", id));
+        const snaps = await Promise.all(refs.map(ref => tx.get(ref)));
+        const index = expected.indexOf(row.missionId);
+        const target = snaps[index];
+        if(!target.exists()) throw new Error("Mission introuvable.");
+        const mission = target.data();
+        if(!["A_VALIDER", "VALIDEE"].includes(normalizeMissionStatus(mission.status))) throw new Error("Mission non terminée.");
+        const missions = snaps.filter(x => x.exists()).map(x => ({...x.data(), missionId:x.id, status:x.id === row.missionId ? "VALIDEE" : x.data().status}));
+        const nextStatus = synthesizeEventStatusFromExpectedMissions(event, missions);
+        const stamp = serverTimestamp();
+        tx.update(refs[index], {status:"VALIDEE", validatedAt:mission.validatedAt || stamp, updatedAt:stamp});
+        tx.update(queueRef, {status:"VALIDEE", validatedAt:queue.validatedAt || stamp, eventOpStatus:nextStatus, updatedAt:stamp});
+        tx.update(eventRef, {status:nextStatus, opStatus:nextStatus, statusUpdatedAt:stamp, updatedAt:stamp});
       });
-
-      await updateDoc(doc(db, "missionQueue", row.queueId), {
-        status: "VALIDEE",
-        validatedAt: serverTimestamp(),
-        updatedAt: serverTimestamp()
-      });
-
-      const nextStatus = await recalcEventStatus(row.eventId);
-
-if(nextStatus === "REALISEE"){
-  await updateDoc(doc(db, "events", row.eventId), {
-    status: "REALISEE",
-    opStatus: "REALISEE",
-    updatedAt: serverTimestamp()
-  });
-}
 
       await updateDoc(doc(db, "users", currentUser.uid), {
         "onboarding.firstProofValidated": true,
         "onboarding.updatedAt": serverTimestamp()
-      });
+      }).catch(err => console.warn("Onboarding non mis à jour", err));
 
       currentOnboarding.firstProofValidated = true;
 
@@ -2072,6 +2045,9 @@ if(nextStatus === "REALISEE"){
     }catch(err){
       console.error("validateMission error", err);
       showAlert("Erreur validation : " + (err?.message || "inconnue"));
+      const progress = document.querySelector(`[data-progress="${CSS.escape(row.queueId)}"]`);
+      if(progress) progress.style.display = "none";
+      progress?.closest(".item")?.classList.remove("validating");
     }
   }
 
