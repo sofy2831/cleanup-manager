@@ -400,7 +400,7 @@
       <div class="card">
         <div class="card-title">
           <span>Gestion facture</span>
-          <span class="small">émission + aperçu</span>
+          <span class="small">enregistrement + aperçu</span>
         </div>
 
         <label for="invoiceNotes">Notes internes</label>
@@ -410,7 +410,7 @@
 
         <div class="card-title" style="font-size:14px; margin-bottom:6px;">
           <span>Paiement</span>
-          <span class="small">bloqué après émission</span>
+          <span class="small">bloqué après envoi</span>
         </div>
 
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
@@ -480,7 +480,7 @@
         <div class="kv" id="bankKv"></div>
 
         <div class="actions">
-          <button class="btn primary" type="button" id="saveBtn">Enregistrer (créer numéro)</button>
+          <button class="btn primary" type="button" id="saveBtn">Enregistrer</button>
           <button class="btn" type="button" id="previewBtn">Aperçu / Imprimer</button>
         </div>
       </div>
@@ -1423,7 +1423,7 @@ function invoiceDueKey(issued,term){
       renderConditions();
       renderBank();
 
-      saveBtn.disabled = false;
+      saveBtn.disabled = !!invNum;
       previewBtn.disabled = false;
     }
 
@@ -1604,7 +1604,7 @@ function invoiceDueKey(issued,term){
 
     function lockUI(locked){
       const issued = !!String(newDocData?.invoiceNumber||"").trim();
-      saveBtn.disabled = !!locked;
+      saveBtn.disabled = !!locked || issued;
       previewBtn.disabled = !!locked;
 
       addLineBtn.disabled = !!locked || issued;
@@ -1723,7 +1723,7 @@ function invoiceDueKey(issued,term){
 
       saveRedoDraftToSession();
       sessionStorage.setItem("invoiceDraftPreview", JSON.stringify(newDocData));
-      location.href = `facture-apercu.html?draft=1`;
+      location.href = `facture-apercu.html?draft=1${newDocData.id ? "&docId="+encodeURIComponent(newDocData.id) : ""}`;
     });
 
     saveBtn.addEventListener("click", async ()=>{
@@ -1740,21 +1740,17 @@ function invoiceDueKey(issued,term){
         const owner = await loadOwnerFromOwnersOrNull(currentUser.uid, newDocData);
         if(!(await confirmBillingProfile(owner?.docId || newDocData.clientSnapshot?.ownerDocId || newDocData.ownerDocId, penaltyModeSel.value, currentUser.uid))) return;
         newDocData.clientType = penaltyModeSel.value === "B2B" ? "PRO" : "PARTICULIER";
-        const invoiceNumber = await ensureInvoiceNumber(currentUser.uid, year);
-
-        newDocData.invoiceNumber = invoiceNumber;
-        newDocData.invoiceStatus = "ISSUED";
-        newDocData.invoiceIssuedAt = serverTimestamp();
-        newDocData.invoiceIssuedDate = String(newDocData.invoiceIssuedDate || todayIso()).trim() || todayIso();
-        newDocData.invoiceIssuedBy = currentUser.uid;
-
+        if(newDocData.invoiceNumber) throw new Error("Facture définitive.");
+        newDocData.invoiceNumber = "";
+        newDocData.invoiceStatus = "DRAFT";
+        delete newDocData.invoiceIssuedDate;
         newDocData.invoiceNotes = String(invoiceNotesEl.value || "").trim();
         newDocData.invoicePaymentMode = String(payModeSel.value || "VIREMENT").toUpperCase();
         newDocData.invoicePaymentTerm = String(payTermSel.value || "RECEPTION").toUpperCase();
         newDocData.invoicePenaltyMode = String(penaltyModeSel.value || "B2C").toUpperCase();
         newDocData.invoicePenaltyText = String(penaltyTextEl.value || "").trim();
         newDocData.invoiceShowCancellation = !!showCancelChk.checked;
-        newDocData.invoiceDueDate = invoiceDueKey(newDocData.invoiceIssuedDate,newDocData.invoicePaymentTerm);
+        delete newDocData.invoiceDueDate;
 
         newDocData.businessSnapshot = newDocData.businessSnapshot || buildBusinessSnapshotFromProfile();
         newDocData.clientSnapshot = newDocData.clientSnapshot || buildClientSnapshotFromSource(newDocData);
@@ -1775,7 +1771,7 @@ function invoiceDueKey(issued,term){
         recalcDraft();
 
         newDocData.updatedAt = serverTimestamp();
-        newDocData.commercialStatus = "FACTURE_EMISE";
+        newDocData.commercialStatus = "FACTURE";
         newDocData.commercialUpdatedAt = serverTimestamp();
 
         // Réserve technique pour la future facturation électronique.
@@ -1791,13 +1787,27 @@ function invoiceDueKey(issued,term){
         };
 
         const payload = { ...newDocData };
-        const created = await addDoc(collection(db,"salesDocuments"), payload);
-        newDocData.id = created.id;
+        delete payload.id; delete payload._draftType;
+        const ref = newDocData.id ? doc(db,"salesDocuments",newDocData.id) : doc(collection(db,"salesDocuments"));
+        await runTransaction(db,async tx=>{
+          const snap=await tx.get(ref);
+          if(snap.exists()){
+            const d=snap.data();
+            if(d.conciergerieUid!==currentUser.uid || d.invoiceNumber || d.ownerVisible || d.sentAt || d.docType!=="INVOICE_REDO") throw new Error("Facture non modifiable.");
+            delete payload.createdAt;
+            tx.update(ref,payload);
+          }else{
+            if(newDocData.id) throw new Error("Brouillon introuvable.");
+            payload.createdAt=serverTimestamp(); tx.set(ref,payload);
+          }
+        });
+        newDocData.id=ref.id;
+        history.replaceState(null,"",`facture-nouv.html?docId=${encodeURIComponent(ref.id)}`);
 
         clearRedoDraftFromSession();
         sessionStorage.removeItem("invoiceDraftPreview");
 
-        showAlert("✅ Nouvelle facture créée (émise).", true);
+        showAlert("✅ Facture enregistrée.", true);
         renderRecap();
       }catch(err){
         console.error(err);
@@ -1857,24 +1867,23 @@ function invoiceDueKey(issued,term){
       currentUser = user;
 
       try{
-        const fromDocId = getParam("fromDocId");
-        if(!fromDocId) throw new Error("fromDocId manquant (URL). Exemple : facture-nouv.html?fromDocId=XXXX");
-
-        const fromAvoirId = getParam("fromAvoirId");
-        if(!fromAvoirId) throw new Error("fromAvoirId manquant (URL). Exemple : facture-nouv.html?fromDocId=XXXX&fromAvoirId=YYYY");
-
         await loadProfile(currentUser.uid);
-        await loadSourceInvoice(fromDocId);
-        const creditDoc = await loadCreditDoc(fromAvoirId);
-
-        const savedDraft = loadRedoDraftFromSession();
-
-        if(savedDraft){
-          newDocData = savedDraft;
-          if(!newDocData.businessSnapshot) newDocData.businessSnapshot = buildBusinessSnapshotFromProfile();
-          if(!newDocData.clientSnapshot) newDocData.clientSnapshot = buildClientSnapshotFromSource(newDocData);
+        const editId=getParam("docId");
+        if(editId){
+          const snap=await getDoc(doc(db,"salesDocuments",editId));
+          if(!snap.exists()) throw new Error("Brouillon introuvable.");
+          const d=snap.data();
+          if(d.conciergerieUid!==currentUser.uid || d.docType!=="INVOICE_REDO" || d.invoiceNumber || d.ownerVisible || d.sentAt) throw new Error("Facture non modifiable.");
+          newDocData={...d,id:editId};
+          await loadSourceInvoice(d.redoFromInvoiceId);
         }else{
-          buildNewDraftFromSource(sourceDocData, creditDoc);
+          const fromDocId=getParam("fromDocId"), fromAvoirId=getParam("fromAvoirId");
+          if(!fromDocId || !fromAvoirId) throw new Error("Facture ou avoir manquant.");
+          await loadSourceInvoice(fromDocId);
+          const creditDoc=await loadCreditDoc(fromAvoirId);
+          const savedDraft=loadRedoDraftFromSession();
+          if(savedDraft && !savedDraft.id && savedDraft.conciergerieUid===currentUser.uid && savedDraft.redoFromInvoiceId===fromDocId && savedDraft.fromCreditDocId===fromAvoirId) newDocData=savedDraft;
+          else buildNewDraftFromSource(sourceDocData,creditDoc);
         }
 
         buildProductSelect();
