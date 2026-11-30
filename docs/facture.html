@@ -395,7 +395,7 @@
       <div class="card">
         <div class="card-title">
           <span>Gestion facture</span>
-          <span class="small">émission + aperçu</span>
+          <span class="small">enregistrement + aperçu</span>
         </div>
 
         <label for="invoiceNotes">Notes internes</label>
@@ -405,7 +405,7 @@
 
         <div class="card-title" style="font-size:14px; margin-bottom:6px;">
           <span>Paiement</span>
-          <span class="small">bloqué après émission</span>
+          <span class="small">bloqué après envoi</span>
         </div>
 
         <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
@@ -665,7 +665,7 @@ function invoiceDueKey(issued,term){
     function invoiceStatusLabel(s){
       const x = String(s||"").toUpperCase().trim();
       if(!x) return "—";
-      if(x === "DRAFT") return "BROUILLON";
+      if(x === "DRAFT") return "ENREGISTRÉE";
       if(x === "ISSUED") return "ÉMISE";
       if(x === "SENT") return "ENVOYÉE";
       if(x === "PAID") return "PAYÉE";
@@ -680,7 +680,7 @@ function invoiceDueKey(issued,term){
         const dlg=document.createElement("dialog"); dlg.className="cuDialog";
         dlg.innerHTML=`<h2>Vérification du régime de facturation</h2><p class="cuNotice"></p><p>Vérifiez les coordonnées et la qualité du client avant l’émission. Vous pouvez revenir au formulaire pour corriger votre choix.</p><div class="cuActions"><button type="button" data-no>Annuler</button><button type="button" class="cuPrimary" data-yes></button></div>`;
         dlg.querySelector('.cuNotice').textContent=message;
-        dlg.querySelector('[data-yes]').textContent='Confirmer '+mode+' et émettre';
+        dlg.querySelector('[data-yes]').textContent='Confirmer '+mode+'';
         let result=false; dlg.addEventListener('close',()=>{dlg.remove();resolve(result);},{once:true});
         dlg.querySelector('[data-no]').onclick=()=>dlg.close(); dlg.querySelector('[data-yes]').onclick=()=>{result=true;dlg.close();};
         document.body.append(dlg);dlg.showModal();dlg.querySelector('[data-no]').focus();
@@ -1869,7 +1869,7 @@ function invoiceDueKey(issued,term){
     function lockUI(locked){
       const hasInvoice = !!String(docData?.invoiceNumber || "").trim();
 
-      saveBtn.disabled = !!locked || !docRef;
+      saveBtn.disabled = !!locked || !docRef || hasInvoice;
       previewBtn.disabled = !!locked || !docRef;
       saveBtn.style.opacity = locked ? "0.75" : "1";
 
@@ -1880,7 +1880,7 @@ function invoiceDueKey(issued,term){
       penaltyTextEl.disabled = hasInvoice || locked;
 
       showCancelChk.disabled = hasInvoice || locked;
-      invoiceNotesEl.disabled = !!locked;
+      invoiceNotesEl.disabled = !!locked || hasInvoice;
     }
 
     payTermSel.addEventListener("change", ()=>{ saveUiState(); try{ renderConditions(); }catch(e){} });
@@ -2028,46 +2028,18 @@ function invoiceDueKey(issued,term){
 
         saveUiState();
 
-        if(!invoiceNumber){
-          invoiceNumber = await ensureInvoiceNumber(currentUser.uid, year);
-          patch.invoiceNumber = invoiceNumber;
-
-          patch.invoiceStatus = "ISSUED";
-          patch.invoiceIssuedAt = serverTimestamp();
-          patch.invoiceIssuedDate = todayIso();
-          patch.invoiceIssuedBy = currentUser.uid;
-          patch.invoiceDueDate = invoiceDueKey(patch.invoiceIssuedDate,patch.invoicePaymentTerm);
-
-          patch.commercialStatus = "FACTURE_EMISE";
-          patch.commercialUpdatedAt = serverTimestamp();
-        }else{
-          const cur = String(docData?.invoiceStatus || "").toUpperCase().trim();
-          patch.invoiceStatus = (cur === "DRAFT" || !cur) ? "ISSUED" : cur;
-          patch.invoiceIssuedDate = String(docData?.invoiceIssuedDate || todayIso()).trim();
-        }
-
-        await updateDoc(docRef, patch);
-
-        try{
-          const sourceKind = String(docData?.sourceKind || "").toUpperCase().trim();
-          const sourceEventId = String(docData?.sourceEventId || "").trim();
-
-          if(sourceKind === "EVENT" && sourceEventId){
-            await updateDoc(doc(db,"events", sourceEventId), {
-              invoiceStatusOnEvent: "ISSUED",
-              invoiceDocId: docRef.id,
-              invoiceDocUpdatedAt: serverTimestamp(),
-              updatedAt: serverTimestamp()
-            });
-          }
-        }catch(e){
-          console.warn("Mirror event invoiceStatusOnEvent failed:", e?.message || e);
-        }
+        if(invoiceNumber) throw new Error("Facture définitive.");
+        Object.assign(patch,{invoiceStatus:"DRAFT",listable:true});
+        await runTransaction(db,async tx=>{
+          const fresh=await tx.get(docRef);
+          if(!fresh.exists() || fresh.data().conciergerieUid!==currentUser.uid || fresh.data().invoiceNumber || fresh.data().ownerVisible || fresh.data().sentAt) throw new Error("Facture non modifiable.");
+          tx.update(docRef,patch);
+        });
 
         const snap2 = await getDoc(docRef);
         docData = { id: snap2.id, ...(snap2.data()||{}) };
 
-        showAlert("✅ Facture enregistrée (émise).", true);
+        showAlert("✅ Facture enregistrée.", true);
         renderRecap();
       }catch(err){
         console.error(err);
