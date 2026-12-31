@@ -92,6 +92,7 @@ label{display:block;margin:9px 0 4px;font-size:12px;font-weight:1000;color:#333}
       <label class="checkItem" style="margin-top:8px;"><input type="checkbox" id="conciergerieSignatureAck"> Je reconnais avoir lu le présent contrat ainsi que les Conditions Générales de Prestations qui y sont annexées ou mises à disposition.</label>
       <div class="actions" style="margin-top:8px;"><button class="btn primary" id="signConciergerieBtn" type="button">Signer électroniquement</button></div>
       <div class="signedBox" id="conciergerieSignatureStatus">Non signé côté conciergerie.</div>
+      <div class="signedBox" id="ownerSignatureStatus">Propriétaire : non signé.</div>
       <div class="hint">Les lieux de signature sont repris automatiquement : ville de la conciergerie pour la conciergerie, ville du propriétaire pour le propriétaire. Les Conditions Générales sont annexées au contrat, sans signature séparée.</div>
 
       <div class="sectionTitle">Conditions générales et annexes</div>
@@ -111,9 +112,10 @@ label{display:block;margin:9px 0 4px;font-size:12px;font-weight:1000;color:#333}
 <nav class="bottom-nav"><a href="planning.html">Planning</a><a href="prestations.html">Production</a><a href="logements.html">Logements</a><a href="import-ical.html">iCal</a><a href="messagerie.html">Messages</a></nav>
 
 <script type="module">
+import { contractState, sameContractVersion } from './contrat-signatures.js';
 import { auth, db } from './firebase-init.js';
 import { onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-auth.js';
-import { collection, query, where, limit, getDocs, doc, getDoc, addDoc, setDoc, serverTimestamp, runTransaction } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js';
+import { collection, query, where, limit, getDocs, doc, getDoc, addDoc, serverTimestamp, runTransaction } from 'https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js';
 
 const $ = id => document.getElementById(id);
 let currentUser = null, profile = {}, currentDocId = '', owners = [], homes = [];
@@ -143,18 +145,12 @@ async function loadProfile(uid){ const s=await getDoc(doc(db,'users',uid)); prof
 async function loadOwners(uid){ const snap=await getDocs(query(collection(db,'owners'),where('conciergerieUid','==',uid),limit(500))); owners=snap.docs.map(s=>({id:s.id,...(s.data()||{})})); $('ownerSelect').innerHTML='<option value="">Choisir</option>'+owners.map(o=>`<option value="${esc(o.id)}">${esc(ownerLabel(o))}</option>`).join(''); }
 async function loadHomes(uid){ const snap=await getDocs(query(collection(db,'homes'),where('conciergerieUid','==',uid),limit(500))); homes=snap.docs.map(s=>({id:s.id,...(s.data()||{})})); refreshHomeSelect(); }
 function refreshHomeSelect(){ const ownerDocId=$('ownerSelect').value; const rows=homes.filter(h=>!ownerDocId||String(h.ownerDocId||h.clientOwnerDocId||'').trim()===ownerDocId); $('homeSelect').innerHTML='<option value="">Aucun / général</option>'+rows.map(h=>`<option value="${esc(h.id)}">${esc(homeLabel(h))}</option>`).join(''); }
-function formatDateFrFromAny(x){
-  if(!x) return '';
-  if(typeof x === 'string') return x.slice(0,10);
-  if(x.toDate) return x.toDate().toISOString().slice(0,10);
-  if(typeof x.seconds === 'number') return new Date(x.seconds*1000).toISOString().slice(0,10);
-  return '';
-}
 function updateConciergerieSignatureUI(){
   const box=$('conciergerieSignatureStatus'), btn=$('signConciergerieBtn');
   if(!box||!btn) return;
-  if(window.__signedByConciergerie){
-    const when=formatDateFrFromAny(window.__conciergerieSignedAt)||'date non renseignée';
+  const state = contractState(loadedContract || {});
+  if(state.agency.signed){
+    const when=state.agency.when;
     const name=window.__conciergerieSignatureName||((profile.businessProfile||{}).companyName)||'Conciergerie';
     box.classList.add('ok');
     box.textContent=`✅ Signé électroniquement par ${name} le ${when}.`;
@@ -163,8 +159,8 @@ function updateConciergerieSignatureUI(){
     $('conciergerieSignatureAck').checked=true;
   }else{
     box.classList.remove('ok');
-    box.textContent='Non signé côté conciergerie.';
-    btn.disabled=false;
+    box.textContent=state.agency.check ? 'Signature à vérifier côté conciergerie.' : 'Non signé côté conciergerie.';
+    btn.disabled=state.archived || state.check;
     btn.textContent='Signer électroniquement';
   }
 }
@@ -189,20 +185,46 @@ function displayDateFr(s){
   const p = v.split('-');
   return p.length === 3 ? `${p[2]}/${p[1]}/${p[0]}` : v;
 }
+let loadedContract = null;
+let unsavedChanges = false;
+function noteChange(event){
+  if (event.target.id !== 'conciergerieSignatureAck') unsavedChanges = true;
+}
+document.addEventListener('input',noteChange);
+document.addEventListener('change',noteChange);
+function setSavedState(d){
+  loadedContract = d;
+  unsavedChanges = false;
+  const state = contractState(d);
+  const readOnly = state.owner.signed || state.check || state.archived;
+  document.querySelectorAll('input,select,textarea').forEach(el=>{
+    if(el.id !== 'conciergerieSignatureAck' && readOnly) el.disabled = true;
+  });
+  $('saveBtn').disabled = readOnly;
+  $('signConciergerieBtn').disabled = state.archived || state.check || state.agency.signed;
+  $('conciergerieSignatureAck').disabled = $('signConciergerieBtn').disabled;
+  $('ownerSignatureStatus').textContent = 'Propriétaire : ' +
+    (state.check && !state.owner.signed ? 'signature à vérifier' : state.owner.label) + '.';
+  if(readOnly) show(state.label + ' — contenu en lecture seule.' +
+    (state.owner.signed && !state.agency.signed && !state.check && !state.archived
+      ? ' La signature de la conciergerie reste possible.' : ''), !state.check);
+}
 function makePreviewData(){ return buildPayload(String(window.__currentContractNumber||'')); }
-function renderPreview(){ if(!currentUser)return; const d=makePreviewData(); const period=d.durationType==='FIXED'?`${d.startDate||'—'} → ${d.endDate||'—'}`:`${d.startDate||'—'} → durée indéterminée`; $('previewBox').textContent=`${d.title||'Contrat de prestation de conciergerie'}\n\nCONCIERGERIE\n${d.businessSnapshot.companyName||'—'}\n${[d.businessSnapshot.address?.street,[d.businessSnapshot.address?.zip,d.businessSnapshot.address?.city].filter(Boolean).join(' ')].filter(Boolean).join('\n')||'Adresse non renseignée'}\n${d.businessSnapshot.billingEmail||''}\n${d.businessSnapshot.phone||''}\n\nPROPRIÉTAIRE\n${d.clientName||'—'}\n${[d.clientAddress?.street,[d.clientAddress?.zip,d.clientAddress?.city].filter(Boolean).join(' ')].filter(Boolean).join('\n')||'Adresse non renseignée'}\n${d.clientEmail||''}\n${d.clientPhone||''}\n\nLOGEMENT\n${d.homeName||'Contrat général'}\n${[d.homeAddress,[d.homeZip,d.homeCity].filter(Boolean).join(' ')].filter(Boolean).join(' • ')||'—'}\n\nPÉRIODE\n${period}\n\nOBJET\n${d.contractObject||'—'}\n\nPRESTATIONS INCLUSES\n${d.servicesSelected.length?'• '+d.servicesSelected.join('\n• '):'—'}\n\nPRESTATIONS COMPLÉMENTAIRES\n${d.extraServices||'—'}\n\nPRÉCISIONS\n${d.servicesTerms||'—'}\n\nCONDITIONS PARTICULIÈRES\n${d.specialTerms||'—'}\n\nCONDITIONS FINANCIÈRES\nMode : ${pricingModeLabel(d.pricingMode)}\n${d.pricingTerms||'—'}\n\nPAIEMENT\n${d.paymentTerms||'—'}\n\nCONSOMMABLES\n${d.consumablesTerms||'—'}\n\nCLÉS / ACCÈS\nNombre de jeux remis : ${d.keysCount||'—'}\n${d.keysTerms||'—'}\n\nCAUTION\n${depositLabel(d.depositManagement)}\n\nINVENTAIRE\n${d.inventoryTerms||'—'}\n\nASSURANCE / RESPONSABILITÉ\n${d.insuranceTerms||'—'}\n\nDÉGRADATIONS / INCIDENTS\n${d.damageTerms||'—'}\n\nARTISANS / PRESTATAIRES EXTÉRIEURS\n${d.contractorsTerms||'—'}\n\nFORCE MAJEURE\n${d.forceMajeureTerms||'—'}\n\nDONNÉES PERSONNELLES\n${d.dataTerms||'—'}\n\nRÉSILIATION\n${d.terminationTerms||'—'}\n\nMODIFICATION DU CONTRAT\n${d.amendmentTerms||'—'}\n\nRÈGLEMENT DES LITIGES\n${d.disputeTerms||'—'}\n\nCONDITIONS GÉNÉRALES\n${d.generalTermsAccepted?'☑ '+d.generalTermsLabel:'☐ Conditions générales non cochées'}\nDocument : ${d.generalTermsUrl}\n\nANNEXES\n${d.annexesSelected.length?'• '+d.annexesSelected.join('\n• '):'Aucune annexe sélectionnée.'}\n\nSIGNATURES\nConciergerie\nFait à : ${d.conciergerieSignaturePlace||'____________________'}\nLe : ${displayDateFr(d.signatureDate)||'____ / ____ / ______'}\nSignature : ${window.__signedByConciergerie ? 'signé électroniquement' : '____________________'}\n\nPropriétaire\nFait à : ${d.ownerSignaturePlace||'____________________'}\nLe : ${displayDateFr(d.signatureDate)||'____ / ____ / ______'}\nSignature : ____________________`; }
-async function loadContract(id){ const s=await getDoc(doc(db,'contracts',id)); if(!s.exists())throw new Error('Contrat introuvable.'); const d=s.data()||{}; window.__currentContractNumber=String(d.contractNumber||''); $('ownerSelect').value=d.ownerDocId||''; refreshHomeSelect(); $('homeSelect').value=d.homeId||''; $('durationType').value=d.durationType||(d.endDate?'FIXED':'INDEFINITE'); $('startDate').value=d.startDate||''; $('endDate').value=d.endDate||''; $('contractTitle').value=d.title||'Contrat de prestation de conciergerie'; $('contractObject').value=d.contractObject||''; setCheckedValues('servicesGrid',d.servicesSelected||[]); $('extraServices').value=d.extraServices||''; $('servicesTerms').value=d.servicesTerms||''; $('specialTerms').value=d.specialTerms||$('specialTerms').value; $('pricingMode').value=d.pricingMode||'SERVICE'; $('pricingTerms').value=d.pricingTerms||''; $('paymentTerms').value=d.paymentTerms||''; $('consumablesTerms').value=d.consumablesTerms||$('consumablesTerms').value; $('keysCount').value=d.keysCount||''; $('depositManagement').value=d.depositManagement||'PLATFORM'; $('keysTerms').value=d.keysTerms||''; $('inventoryTerms').value=d.inventoryTerms||''; $('insuranceTerms').value=d.insuranceTerms||''; $('damageTerms').value=d.damageTerms||$('damageTerms').value; $('contractorsTerms').value=d.contractorsTerms||$('contractorsTerms').value; $('forceMajeureTerms').value=d.forceMajeureTerms||$('forceMajeureTerms').value; $('dataTerms').value=d.dataTerms||$('dataTerms').value; $('terminationTerms').value=d.terminationTerms||''; $('amendmentTerms').value=d.amendmentTerms||$('amendmentTerms').value; $('disputeTerms').value=d.disputeTerms||$('disputeTerms').value; $('signatureDate').value=d.signatureDate||''; $('acceptGeneralTerms').checked=d.generalTermsAccepted!==false; setCheckedValues('annexesGrid',d.annexesSelected||[]); window.__signedByConciergerie=d.signedByConciergerie===true; window.__conciergerieSignedAt=d.conciergerieSignedAt||''; window.__conciergerieSignatureName=d.conciergerieSignatureName||''; refreshDurationUI(); updateConciergerieSignatureUI(); renderPreview(); }
+function previewSignature(side){
+  const state=contractState(loadedContract || {});
+  const part=state[side];
+  if(part.signed) return 'Signature électronique : ' + part.when + ' (heure de Paris)';
+  return part.check || state.check ? 'Signature à vérifier' : 'Signature : ____________________';
+}
+function renderPreview(){ if(!currentUser)return; const d=makePreviewData(); const period=d.durationType==='FIXED'?`${d.startDate||'—'} → ${d.endDate||'—'}`:`${d.startDate||'—'} → durée indéterminée`; $('previewBox').textContent=`${d.title||'Contrat de prestation de conciergerie'}\n\nCONCIERGERIE\n${d.businessSnapshot.companyName||'—'}\n${[d.businessSnapshot.address?.street,[d.businessSnapshot.address?.zip,d.businessSnapshot.address?.city].filter(Boolean).join(' ')].filter(Boolean).join('\n')||'Adresse non renseignée'}\n${d.businessSnapshot.billingEmail||''}\n${d.businessSnapshot.phone||''}\n\nPROPRIÉTAIRE\n${d.clientName||'—'}\n${[d.clientAddress?.street,[d.clientAddress?.zip,d.clientAddress?.city].filter(Boolean).join(' ')].filter(Boolean).join('\n')||'Adresse non renseignée'}\n${d.clientEmail||''}\n${d.clientPhone||''}\n\nLOGEMENT\n${d.homeName||'Contrat général'}\n${[d.homeAddress,[d.homeZip,d.homeCity].filter(Boolean).join(' ')].filter(Boolean).join(' • ')||'—'}\n\nPÉRIODE\n${period}\n\nOBJET\n${d.contractObject||'—'}\n\nPRESTATIONS INCLUSES\n${d.servicesSelected.length?'• '+d.servicesSelected.join('\n• '):'—'}\n\nPRESTATIONS COMPLÉMENTAIRES\n${d.extraServices||'—'}\n\nPRÉCISIONS\n${d.servicesTerms||'—'}\n\nCONDITIONS PARTICULIÈRES\n${d.specialTerms||'—'}\n\nCONDITIONS FINANCIÈRES\nMode : ${pricingModeLabel(d.pricingMode)}\n${d.pricingTerms||'—'}\n\nPAIEMENT\n${d.paymentTerms||'—'}\n\nCONSOMMABLES\n${d.consumablesTerms||'—'}\n\nCLÉS / ACCÈS\nNombre de jeux remis : ${d.keysCount||'—'}\n${d.keysTerms||'—'}\n\nCAUTION\n${depositLabel(d.depositManagement)}\n\nINVENTAIRE\n${d.inventoryTerms||'—'}\n\nASSURANCE / RESPONSABILITÉ\n${d.insuranceTerms||'—'}\n\nDÉGRADATIONS / INCIDENTS\n${d.damageTerms||'—'}\n\nARTISANS / PRESTATAIRES EXTÉRIEURS\n${d.contractorsTerms||'—'}\n\nFORCE MAJEURE\n${d.forceMajeureTerms||'—'}\n\nDONNÉES PERSONNELLES\n${d.dataTerms||'—'}\n\nRÉSILIATION\n${d.terminationTerms||'—'}\n\nMODIFICATION DU CONTRAT\n${d.amendmentTerms||'—'}\n\nRÈGLEMENT DES LITIGES\n${d.disputeTerms||'—'}\n\nCONDITIONS GÉNÉRALES\n${d.generalTermsAccepted?'☑ '+d.generalTermsLabel:'☐ Conditions générales non cochées'}\nDocument : ${d.generalTermsUrl}\n\nANNEXES\n${d.annexesSelected.length?'• '+d.annexesSelected.join('\n• '):'Aucune annexe sélectionnée.'}\n\nSIGNATURES\nConciergerie\nFait à : ${d.conciergerieSignaturePlace||'____________________'}\n${previewSignature('agency')}\n\nPropriétaire\nFait à : ${d.ownerSignaturePlace||'____________________'}\n${previewSignature('owner')}`; }
+async function loadContract(id){ const s=await getDoc(doc(db,'contracts',id)); if(!s.exists())throw new Error('Contrat introuvable.'); const d=s.data()||{}; window.__currentContractNumber=String(d.contractNumber||''); $('ownerSelect').value=d.ownerDocId||''; refreshHomeSelect(); $('homeSelect').value=d.homeId||''; $('durationType').value=d.durationType||(d.endDate?'FIXED':'INDEFINITE'); $('startDate').value=d.startDate||''; $('endDate').value=d.endDate||''; $('contractTitle').value=d.title||'Contrat de prestation de conciergerie'; $('contractObject').value=d.contractObject||''; setCheckedValues('servicesGrid',d.servicesSelected||[]); $('extraServices').value=d.extraServices||''; $('servicesTerms').value=d.servicesTerms||''; $('specialTerms').value=d.specialTerms||$('specialTerms').value; $('pricingMode').value=d.pricingMode||'SERVICE'; $('pricingTerms').value=d.pricingTerms||''; $('paymentTerms').value=d.paymentTerms||''; $('consumablesTerms').value=d.consumablesTerms||$('consumablesTerms').value; $('keysCount').value=d.keysCount||''; $('depositManagement').value=d.depositManagement||'PLATFORM'; $('keysTerms').value=d.keysTerms||''; $('inventoryTerms').value=d.inventoryTerms||''; $('insuranceTerms').value=d.insuranceTerms||''; $('damageTerms').value=d.damageTerms||$('damageTerms').value; $('contractorsTerms').value=d.contractorsTerms||$('contractorsTerms').value; $('forceMajeureTerms').value=d.forceMajeureTerms||$('forceMajeureTerms').value; $('dataTerms').value=d.dataTerms||$('dataTerms').value; $('terminationTerms').value=d.terminationTerms||''; $('amendmentTerms').value=d.amendmentTerms||$('amendmentTerms').value; $('disputeTerms').value=d.disputeTerms||$('disputeTerms').value; $('signatureDate').value=d.signatureDate||''; $('acceptGeneralTerms').checked=d.generalTermsAccepted!==false; setCheckedValues('annexesGrid',d.annexesSelected||[]); window.__signedByConciergerie=d.signedByConciergerie===true; window.__conciergerieSignedAt=d.conciergerieSignedAt||''; window.__conciergerieSignatureName=d.conciergerieSignatureName||''; refreshDurationUI(); setSavedState(d); updateConciergerieSignatureUI(); renderPreview(); }
 function restoreDraftToForm(d){ $('ownerSelect').value=d.ownerDocId||''; refreshHomeSelect(); $('homeSelect').value=d.homeId||''; $('durationType').value=d.durationType||'INDEFINITE'; $('startDate').value=d.startDate||today(); $('endDate').value=d.endDate||''; $('contractTitle').value=d.title||'Contrat de prestation de conciergerie'; $('contractObject').value=d.contractObject||''; setCheckedValues('servicesGrid',d.servicesSelected||[]); $('extraServices').value=d.extraServices||''; $('servicesTerms').value=d.servicesTerms||''; $('specialTerms').value=d.specialTerms||$('specialTerms').value; $('pricingMode').value=d.pricingMode||'SERVICE'; $('pricingTerms').value=d.pricingTerms||''; $('paymentTerms').value=d.paymentTerms||''; $('consumablesTerms').value=d.consumablesTerms||$('consumablesTerms').value; $('keysCount').value=d.keysCount||''; $('depositManagement').value=d.depositManagement||'PLATFORM'; $('keysTerms').value=d.keysTerms||''; $('inventoryTerms').value=d.inventoryTerms||''; $('insuranceTerms').value=d.insuranceTerms||''; $('damageTerms').value=d.damageTerms||$('damageTerms').value; $('contractorsTerms').value=d.contractorsTerms||$('contractorsTerms').value; $('forceMajeureTerms').value=d.forceMajeureTerms||$('forceMajeureTerms').value; $('dataTerms').value=d.dataTerms||$('dataTerms').value; $('terminationTerms').value=d.terminationTerms||''; $('amendmentTerms').value=d.amendmentTerms||$('amendmentTerms').value; $('disputeTerms').value=d.disputeTerms||$('disputeTerms').value; $('signatureDate').value=d.signatureDate||''; $('acceptGeneralTerms').checked=d.generalTermsAccepted!==false; setCheckedValues('annexesGrid',d.annexesSelected||[]); window.__signedByConciergerie=d.signedByConciergerie===true; window.__conciergerieSignedAt=d.conciergerieSignedAt||''; window.__conciergerieSignatureName=d.conciergerieSignatureName||''; refreshDurationUI(); updateConciergerieSignatureUI(); renderPreview(); }
 function openPreview(){ const payload=buildPayload(currentDocId?String(window.__currentContractNumber||''):'Brouillon'); try{ sessionStorage.setItem('contractDraftPreview',JSON.stringify(payload)); sessionStorage.setItem('contractReturnUrl', currentDocId ? `contrat.html?docId=${encodeURIComponent(currentDocId)}` : 'contrat.html?draft=1'); }catch(e){} if(currentDocId)location.href=`contrat-apercu.html?docId=${encodeURIComponent(currentDocId)}`; else location.href='contrat-apercu.html?draft=1'; }
 async function save(options={}){
   hide();
   try{
-    let num='';
-
-    if(currentDocId){
-      const old=await getDoc(doc(db,'contracts',currentDocId));
-      num=old.exists()?String(old.data().contractNumber||''):'';
-    }
+    if(currentDocId && !loadedContract) throw new Error('Attends le chargement du contrat.');
+    let num=window.__currentContractNumber || '';
 
     if(!num) num=await nextContractNumber(currentUser.uid);
 
@@ -211,7 +233,22 @@ async function save(options={}){
     const payload=buildPayload(num, options.forcedStatus || null);
 
     if(currentDocId){
-      await setDoc(doc(db,'contracts',currentDocId),payload,{merge:true});
+      // Ne jamais réécrire DRAFT depuis le formulaire sur un contrat existant.
+      delete payload.contractStatus;
+      const ref=doc(db,'contracts',currentDocId);
+      await runTransaction(db, async tx => {
+        const snap=await tx.get(ref);
+        if(!snap.exists() || !loadedContract) throw new Error('Contrat introuvable. Recharge la page.');
+        const d=snap.data(), state=contractState(d);
+        if(d.conciergerieUid !== currentUser.uid || state.owner.signed || state.archived || state.check || !sameContractVersion(loadedContract,d)){
+          throw new Error('Contrat signé, archivé ou modifié. Recharge la page avant de continuer.');
+        }
+        if(d.ownerVisible && (d.ownerDocId !== payload.ownerDocId || (payload.ownerUid && d.ownerUid !== payload.ownerUid))){
+          throw new Error('Le propriétaire ne peut pas être remplacé après publication.');
+        }
+        if(d.ownerVisible) delete payload.ownerUid;
+        tx.update(ref,payload);
+      });
     } else {
       const created=await addDoc(collection(db,'contracts'),{
         ...payload,
@@ -222,6 +259,9 @@ async function save(options={}){
       history.replaceState(null,'',`contrat.html?docId=${encodeURIComponent(currentDocId)}`);
     }
 
+    const saved=await getDoc(doc(db,'contracts',currentDocId));
+    if(!saved.exists()) throw new Error('Contrat introuvable.');
+    setSavedState(saved.data());
     if(!options.silent){
       show('✅ Contrat enregistré.',true);
     }
@@ -237,26 +277,39 @@ async function signConciergerie(){
   hide();
   try{
     if(!$('conciergerieSignatureAck').checked){ show('⛔ Coche d’abord la reconnaissance de lecture du contrat et des conditions générales.'); return; }
+    if(currentDocId && unsavedChanges) throw new Error('Enregistre tes modifications avant de signer.');
     if(!$('signatureDate').value) $('signatureDate').value=today();
-   if(!currentDocId) await save({ forcedStatus:'DRAFT', silent:true });
+    if(!currentDocId) await save({ forcedStatus:'DRAFT', silent:true });
     if(!currentDocId) throw new Error('Contrat non enregistré.');
     const bp=profile.businessProfile||{};
     const name=String(bp.companyName||profile.displayName||currentUser.email||'Conciergerie');
-    await setDoc(doc(db,'contracts',currentDocId),{
-      signedByConciergerie:true,
-      conciergerieSignedAt:serverTimestamp(),
-      conciergerieSignedByUid:currentUser.uid,
-      conciergerieSignatureName:name,
-      conciergerieSignatureAck:true,
-      conciergerieSignatureText:'Je reconnais avoir lu le présent contrat ainsi que les Conditions Générales de Prestations qui y sont annexées ou mises à disposition.',
-      signatureDate:val('signatureDate'),
-      updatedAt:serverTimestamp()
-    },{merge:true});
-    window.__signedByConciergerie=true;
-    window.__conciergerieSignedAt=new Date().toISOString();
-    window.__conciergerieSignatureName=name;
-    updateConciergerieSignatureUI();
-    renderPreview();
+    const ref=doc(db,'contracts',currentDocId);
+    await runTransaction(db, async tx => {
+      const snap=await tx.get(ref);
+      if(!snap.exists() || !loadedContract) throw new Error('Contrat introuvable.');
+      const d=snap.data(), state=contractState(d);
+      if(d.conciergerieUid !== currentUser.uid || state.archived || state.check || state.agency.signed
+          || !sameContractVersion(loadedContract,d)) throw new Error('Contrat indisponible ou modifié. Recharge la page avant de signer.');
+      tx.update(ref,{
+        signedByConciergerie:true,
+        conciergerieSignedAt:serverTimestamp(),
+        conciergerieSignedByUid:currentUser.uid,
+        conciergerieSignatureName:name,
+        conciergerieSignatureAck:true,
+        conciergerieSignatureText:'Je reconnais avoir lu le présent contrat ainsi que les Conditions Générales de Prestations qui y sont annexées ou mises à disposition.',
+        ...(state.owner.signed
+          ? {contractStatus:'SIGNED', signedAt:serverTimestamp()}
+          : {signatureDate:val('signatureDate')}),
+        updatedAt:serverTimestamp()
+      });
+    });
+    $('signConciergerieBtn').disabled=true;
+    try {
+      await loadContract(currentDocId);
+    } catch {
+      show('Signature enregistrée. Recharge la page pour afficher son horodatage.');
+      return;
+    }
     show('✅ Contrat signé électroniquement côté conciergerie.',true);
   }catch(e){ console.error(e); show('⛔ '+(e?.message||'Erreur signature')); }
 }

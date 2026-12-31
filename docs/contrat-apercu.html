@@ -95,9 +95,10 @@
   </div></div>
 
   <script type="module">
+import { contractState, sameContractVersion } from './contrat-signatures.js';
     import { auth, db } from "./firebase-init.js";
     import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-auth.js";
-    import { doc, getDoc, updateDoc, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
+    import { doc, getDoc, runTransaction, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
 
     const $ = id => document.getElementById(id);
     const qs = new URLSearchParams(location.search);
@@ -183,14 +184,18 @@ const fromList = qs.get("from") === "list";
       const bs = d.businessSnapshot || {};
       const ownerCity = d.ownerSignaturePlace || d.clientAddress?.city || d.ownerCity || d.homeCity || d.signaturePlace || "____________________";
       const conciergerieCity = d.conciergerieSignaturePlace || bs.address?.city || d.homeCity || d.signaturePlace || "____________________";
-      const date = formatDateFrFromAny(d.signatureDate) || d.signatureDate || "____ / ____ / ______";
-      return { ownerPlace:String(ownerCity).trim(), conciergeriePlace:String(conciergerieCity).trim(), date:String(date).trim() };
+      return { ownerPlace:String(ownerCity).trim(), conciergeriePlace:String(conciergerieCity).trim() };
     }
     function signatureLine(role, d){
-      const contractSignatureDate = signatureMeta(d).date;
-      if(role === "conciergerie" && d.signedByConciergerie === true){ const name = d.conciergerieSignatureName || d.businessSnapshot?.companyName || "la conciergerie"; return `Signature : signé électroniquement par ${esc(name)} le ${esc(contractSignatureDate)}`; }
-      if(role === "owner" && d.signedByOwner === true){ const name = d.ownerSignatureName || d.clientName || d.ownerName || "le propriétaire"; return `Signature : signé électroniquement par ${esc(name)} le ${esc(contractSignatureDate)}`; }
-      return 'Signature précédée de la mention « Lu et approuvé » :';
+      const owner = role === 'owner';
+      const state = contractState(d);
+      const signature = owner ? state.owner : state.agency;
+      if (signature.check || (state.check && !signature.signed)) return 'Signature à vérifier';
+      if (!signature.signed) return 'Signature précédée de la mention « Lu et approuvé » :';
+      const name = owner
+        ? d.ownerSignatureName || d.clientName || d.ownerName || 'le propriétaire'
+        : d.conciergerieSignatureName || d.businessSnapshot?.companyName || 'la conciergerie';
+      return `Signature électronique : ${esc(name)}<br>Le ${esc(signature.when)} (heure de Paris)`;
     }
 
     function setBackButton(){
@@ -229,49 +234,47 @@ if(listBackBtn){
     }
 
     async function signOwnerContract(){
-      if(!docId || isDraft) return;
-
-      const d = contractData || {};
-
-      if(d.signedByOwner === true){
-        show("✅ Contrat déjà signé côté propriétaire.");
+      const viewed = contractData;
+      if (!isOwnerView || !docId || isDraft || !viewed || !currentUser) return;
+      if (!confirm("Signer électroniquement ce contrat ?")) return;
+      const btn = $("ownerSignBtn");
+      btn.disabled = true;
+      try {
+        const ref = doc(db, "contracts", docId);
+        await runTransaction(db, async tx => {
+          const snap = await tx.get(ref);
+          if (!snap.exists()) throw new Error("Contrat introuvable.");
+          const d = snap.data();
+          const state = contractState(d);
+          if (d.ownerUid !== currentUser.uid || d.ownerVisible !== true || state.archived || state.check) {
+            throw new Error("Signature indisponible. Vérifie le contrat avec la conciergerie.");
+          }
+          if (state.owner.signed) throw new Error("Contrat déjà signé. Recharge la page.");
+          if (!sameContractVersion(viewed, d)) throw new Error("Contrat modifié. Recharge la page pour le relire avant signature.");
+          const ownerName = d.clientName || d.ownerName || currentUser.displayName || currentUser.email || "le propriétaire";
+          tx.update(ref, {
+            signedByOwner: true,
+            ownerSignedAt: serverTimestamp(),
+            ownerSignedByUid: currentUser.uid,
+            ownerSignatureName: ownerName,
+            ownerSignatureText: "Je reconnais avoir lu et accepté le présent contrat ainsi que les Conditions Générales de Prestations qui y sont annexées.",
+            contractStatus: state.agency.signed ? "SIGNED" : "SENT",
+            ...(state.agency.signed ? {signedAt: serverTimestamp()} : {}),
+            updatedAt: serverTimestamp()
+          });
+        });
+      } catch(e) {
+        btn.disabled = false;
+        show("⛔ " + (e?.message || "Erreur signature propriétaire"));
         return;
       }
-
-      if(!confirm("Signer électroniquement ce contrat ?")) return;
-
-      try{
-        const ownerName = d.clientName || d.ownerName || currentUser?.displayName || currentUser?.email || "le propriétaire";
-        const nextStatus = d.signedByConciergerie === true ? "SIGNED" : "SENT";
-
-        const payload = {
-          signedByOwner: true,
-          ownerSignedAt: serverTimestamp(),
-          ownerSignedByUid: currentUser.uid,
-          ownerSignatureName: ownerName,
-          ownerSignatureText: "Je reconnais avoir lu et accepté le présent contrat ainsi que les Conditions Générales de Prestations qui y sont annexées.",
-          contractStatus: nextStatus,
-          updatedAt: serverTimestamp()
-        };
-
-        if(nextStatus === "SIGNED"){
-          payload.signedAt = serverTimestamp();
-        }
-
-        await updateDoc(doc(db, "contracts", docId), payload);
-
-        contractData = {
-          ...contractData,
-          signedByOwner: true,
-          ownerSignatureName: ownerName,
-          contractStatus: nextStatus
-        };
-
-        renderContract();
-        show("✅ Contrat signé électroniquement.");
-      }catch(e){
-        console.error(e);
-        show("⛔ " + (e?.message || "Erreur signature propriétaire"));
+      // Ne pas substituer l'heure locale du navigateur à celle du serveur.
+      btn.textContent = "Contrat signé";
+      try {
+        await loadContract();
+        show("✅ Signature du propriétaire enregistrée.");
+      } catch {
+        show("Signature enregistrée. Recharge la page pour afficher son horodatage.");
       }
     }
 
@@ -360,8 +363,11 @@ if(listBackBtn){
       setText("disputeTerms", d.disputeTerms);
 
       const sig = signatureMeta(d);
-      $("signConciergerie").innerHTML = `<strong>La conciergerie</strong><br><br>Fait à : ${esc(sig.conciergeriePlace)}<br>Date : ${esc(sig.date)}<br><br>${signatureLine("conciergerie", d)}`;
-      $("signOwner").innerHTML = `<strong>Le propriétaire</strong><br><br>Fait à : ${esc(sig.ownerPlace)}<br>Date : ${esc(sig.date)}<br><br>${signatureLine("owner", d)}`;
+      const state = contractState(d);
+      const dateLine = signature => signature.signed || signature.check || state.check
+        ? '' : '<br>Date : ____ / ____ / ______';
+      $("signConciergerie").innerHTML = `<strong>La conciergerie</strong><br><br>Fait à : ${esc(sig.conciergeriePlace)}${dateLine(state.agency)}<br><br>${signatureLine("conciergerie", d)}`;
+      $("signOwner").innerHTML = `<strong>Le propriétaire</strong><br><br>Fait à : ${esc(sig.ownerPlace)}${dateLine(state.owner)}<br><br>${signatureLine("owner", d)}`;
 
       const cgUrl = String(d.generalTermsUrl || "conditions-generales-conciergerie.html").trim() || "conditions-generales-conciergerie.html";
       setText("generalTermsBox", d.generalTermsAccepted === false ? "☐ Conditions générales de prestations non acceptées." : `☑ ${d.generalTermsLabel || "Conditions Générales de Prestations - Version 1.0 du 01/07/2026"}\nDocument associé : ${cgUrl}\nLes conditions générales sont reproduites intégralement à la suite du présent contrat. Elles constituent une annexe acceptée par la signature du contrat principal.`);
@@ -378,10 +384,12 @@ if(listBackBtn){
         $("logoFallback").style.display = "block";
       }
 
+      if(state.check) show("Signature à vérifier : contacte la conciergerie avant de signer.");
       const ownerSignBtn = $("ownerSignBtn");
       if(ownerSignBtn){
-        ownerSignBtn.style.display = isOwnerView && !isDraft ? "inline-flex" : "none";
-        if(d.signedByOwner === true){
+        ownerSignBtn.style.display = isOwnerView && !isDraft && d.ownerVisible === true
+          && currentUser?.uid === d.ownerUid && !state.archived && !state.check ? "inline-flex" : "none";
+        if(state.owner.signed){
           ownerSignBtn.textContent = "Contrat déjà signé";
           ownerSignBtn.disabled = true;
         }else{
