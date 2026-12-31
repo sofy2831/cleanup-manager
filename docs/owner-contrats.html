@@ -29,7 +29,7 @@
     </div>
     <div class="wrap">
       <div class="searchRow">
-        <div class="field"><label for="filterStatus">Statut</label><select id="filterStatus"><option value="ALL">Tous</option><option value="SENT">Envoyés</option><option value="SIGNED">Signés</option><option value="DRAFT">Brouillons visibles</option><option value="ARCHIVED">Archivés</option></select></div>
+        <div class="field"><label for="filterStatus">Statut</label><select id="filterStatus"><option value="ALL">Tous</option><option value="SENT">Envoyés</option><option value="SIGNED">Signés par les deux parties</option><option value="CHECK">Signatures à vérifier</option><option value="DRAFT">Brouillons visibles</option><option value="ARCHIVED">Archivés</option></select></div>
         <div class="field"><label for="searchInput">Recherche</label><input id="searchInput" type="text" placeholder="N° contrat, logement, conciergerie…" /></div>
         <button class="btn primary" id="refreshBtn" type="button">Rafraîchir</button>
       </div>
@@ -44,6 +44,7 @@
     <a href="owner-messages.html" id="navMessages">Messages</a>
   </nav>
   <script type="module">
+import { contractState, matchesContractStatus } from './contrat-signatures.js';
     import { auth, db } from "./firebase-init.js";
     import { onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-auth.js";
     import { doc, getDoc, collection, query, where, getDocs, orderBy, limit } from "https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore.js";
@@ -59,12 +60,15 @@
     function esc(s){return String(s||"").replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;").replaceAll("'","&#039;")}
     function showAlert(msg){alertBox.style.display="block";alertBox.textContent=msg}function hideAlert(){alertBox.style.display="none";alertBox.textContent=""}function normalize(s){return String(s||"").trim().toLowerCase()}
     function fmtDate(x){if(!x)return"—";try{if(x?.toDate?.())return x.toDate().toLocaleDateString("fr-FR");const s=String(x).trim();if(/^\d{4}-\d{2}-\d{2}$/.test(s)){const[y,m,d]=s.split("-");return `${d}/${m}/${y}`}const d=new Date(s);if(!isNaN(d.getTime()))return d.toLocaleDateString("fr-FR");return"—"}catch{return"—"}}
-    function statusMeta(s){const st=String(s||"DRAFT").toUpperCase().trim();if(st==="SIGNED")return{txt:"SIGNÉ",cls:"ok"};if(st==="SENT")return{txt:"ENVOYÉ",cls:""};if(st==="ARCHIVED")return{txt:"ARCHIVÉ",cls:"warn"};return{txt:"BROUILLON",cls:"warn"}}
+    function statusMeta(d){
+      const state = contractState(d);
+      return {txt:state.label, cls:state.both && !state.archived ? 'ok' : 'warn'};
+    }
     function periodLabel(d){const type=String(d.durationType||"INDEFINITE").toUpperCase(),start=fmtDate(d.startDate),end=fmtDate(d.endDate);return type==="FIXED"?`${start} → ${end}`:`${start} → durée indéterminée`}
-    function matchesFilter(item){const f=String(filterStatus.value||"ALL").toUpperCase();if(f==="ALL")return true;return String(item.contractStatus||"DRAFT").toUpperCase()===f}
+    function matchesFilter(item){return matchesContractStatus(item, filterStatus.value)}
     function matchesSearch(item){const q=normalize(searchInput.value);if(!q)return true;const hay=[item.contractNumber,item.title,item.homeName,item.homeAddress,item.clientName,item.businessSnapshot?.companyName,conciergerieName].filter(Boolean).join(" ").toLowerCase();return hay.includes(q)}
     function getFiltered(){return allContracts.filter(x=>matchesFilter(x)&&matchesSearch(x))}
-    function renderList(){const rows=getFiltered();listEl.innerHTML="";if(!rows.length){const empty=document.createElement("div");empty.className="empty";empty.textContent="Aucun contrat visible pour le moment.";listEl.appendChild(empty);return}rows.forEach(c=>{const st=statusMeta(c.contractStatus),title=String(c.title||"Contrat de prestation de conciergerie").trim(),number=String(c.contractNumber||"—").trim(),home=String(c.homeName||"Contrat général").trim(),business=String(c.businessSnapshot?.companyName||conciergerieName||"Conciergerie").trim();const u=new URL("contrat-apercu.html",location.href);u.searchParams.set("docId",c.id);u.searchParams.set("owner","1");if(token)u.searchParams.set("token",token);const card=document.createElement("div");card.className="card";card.innerHTML=`<div class="left"><div class="row1"><span class="num">${esc(title)}</span><span class="status ${esc(st.cls)}">${esc(st.txt)}</span></div><div class="meta"><div><span class="mut">N° :</span> ${esc(number)}</div><div><span class="mut">Conciergerie :</span> ${esc(business)}</div><div><span class="mut">Logement :</span> ${esc(home)}</div><div><span class="mut">Période :</span> ${esc(periodLabel(c))}</div></div></div><div class="right">${consultMode ? `<span class="status">Consultation</span>` : `<a class="btn primary" href="${u.pathname+"?"+u.searchParams.toString()}">Aperçu</a>`}</div>`;listEl.appendChild(card)})}
+    function renderList(){const rows=getFiltered();listEl.innerHTML="";if(!rows.length){const empty=document.createElement("div");empty.className="empty";empty.textContent="Aucun contrat visible pour le moment.";listEl.appendChild(empty);return}rows.forEach(c=>{const st=statusMeta(c),title=String(c.title||"Contrat de prestation de conciergerie").trim(),number=String(c.contractNumber||"—").trim(),home=String(c.homeName||"Contrat général").trim(),business=String(c.businessSnapshot?.companyName||conciergerieName||"Conciergerie").trim();const u=new URL("contrat-apercu.html",location.href);u.searchParams.set("docId",c.id);u.searchParams.set("owner","1");if(token)u.searchParams.set("token",token);const card=document.createElement("div");card.className="card";card.innerHTML=`<div class="left"><div class="row1"><span class="num">${esc(title)}</span><span class="status ${esc(st.cls)}">${esc(st.txt)}</span></div><div class="meta"><div><span class="mut">N° :</span> ${esc(number)}</div><div><span class="mut">Conciergerie :</span> ${esc(business)}</div><div><span class="mut">Logement :</span> ${esc(home)}</div><div><span class="mut">Période :</span> ${esc(periodLabel(c))}</div></div></div><div class="right">${consultMode ? `<span class="status">Consultation</span>` : `<a class="btn primary" href="${u.pathname+"?"+u.searchParams.toString()}">${contractState(c).waiting ? 'Consulter et signer' : 'Aperçu'}</a>`}</div>`;listEl.appendChild(card)})}
     async function loadConciergerieName(uid){try{if(!uid)return"";const snap=await getDoc(doc(db,"users",uid));const d=snap.exists()?(snap.data()||{}):{};return String(d?.businessProfile?.companyName||d?.companyName||"").trim()}catch{return""}}
     async function loadContracts(){hideAlert();listEl.innerHTML='<div class="empty">Chargement des contrats…</div>';const qContracts=query(collection(db,"contracts"),where("ownerUid","==",String(targetOwnerUid||currentUser.uid)),where("conciergerieUid","==",String(currentConciergerieUid)),where("ownerVisible","==",true),orderBy("updatedAt","desc"),limit(100));const snap=await getDocs(qContracts);allContracts=snap.docs.map(s=>({id:s.id,...(s.data()||{})}));renderList()}
     async function initUser(user){
